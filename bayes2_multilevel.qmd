@@ -1,0 +1,1509 @@
+---
+title: "bayes2_multilevel"
+format: html
+editor: visual
+---
+
+Quarto enables you to weave together content and executable code into a finished document.
+
+## 1. Load Required Packages
+
+```{r}
+###############################################################################
+# 1. LOAD REQUIRED PACKAGES
+###############################################################################
+library(readxl)     
+library(dplyr)       
+library(tidyr)       
+library(glmnet)      
+library(kableExtra)  
+library(rstanarm)    
+library(broom.mixed) 
+library(ggplot2)     
+library(bayesplot)   
+library(bayestestR)  
+library(posterior)   
+```
+
+## 2. Read Data
+
+```{r}
+###############################################################################
+# 2. READ DATA
+###############################################################################
+pirls_path <- "~/Downloads/TUR_R.xlsx"
+TUR_R <- read_excel(pirls_path)
+```
+
+## 3. Define Variables
+
+```{r}
+###############################################################################
+# 3. DEFINE VARIABLES
+###############################################################################
+plausible_vars <- c("ASRREA01", "ASRREA02", "ASRREA03", "ASRREA04", "ASRREA05")
+predictor_vars <- c(
+  "ASBG01", "ACBG03A", "ACBG03B", "ASDGHRL",
+  "ASDHSES", "ASDHPLR", "ASDHEDUP", "ASDGSLR",
+  "ASDG05S", "ASBH12", "ASBH13", "ATBR16"
+)
+group_var_name <- "IDSCHOOL"
+```
+
+## 4. Check Missing Values Before Cleaning
+
+```{r}
+###############################################################################
+# 4. CHECK MISSING VALUES BEFORE CLEANING
+###############################################################################
+cat("Checking missing values before filtering:\n")
+print(colSums(is.na(TUR_R[c(plausible_vars, predictor_vars)]))) 
+```
+
+## 5. Data Cleaning & Factor Recoding
+
+.
+
+```{r}
+###############################################################################
+# 5. DATA CLEANING & FACTOR RECODING
+###############################################################################
+TUR_R2_clean <- TUR_R %>%
+  mutate(
+    ASBG01  = factor(ASBG01, levels = c(1, 2), labels = c("Girl", "Boy")),
+    ACBG03A = factor(ACBG03A, levels = c(1, 2, 3, 4),
+                    labels = c("0–10%", "11–25%", "26–50%", "More than 50%")),
+    ACBG03B = factor(ACBG03B, levels = c(1, 2, 3, 4),
+                    labels = c("0–10%", "11–25%", "26–50%", "More than 50%")),
+    ASDGHRL = factor(ASDGHRL, levels = c(3, 2, 1),
+                    labels = c("Many resources", "Some resources", "Few resources")),
+    ASDHSES = factor(ASDHSES, levels = c(3, 2, 1),
+                    labels = c("Upper", "Middle", "Lower")),
+    ASDHPLR = factor(ASDHPLR, levels = c(1, 2, 3),
+                    labels = c("Very much like", "Somewhat like", "Do not like")),
+    ASDHEDUP = factor(ASDHEDUP, levels = c(1, 2, 3, 4, 5),
+                      labels = c("University or higher", "Post-secondary not university",
+                                 "Upper secondary", "Lower secondary",
+                                 "Some primary/lower secondary or no school")),
+    ASDGSLR = factor(ASDGSLR, levels = c(1, 2, 3),
+                    labels = c("Very much like reading", "Somewhat like reading", "Do not like reading")),
+    ASBH12  = factor(ASBH12, levels = c(5, 1, 2, 3, 4),
+                    labels = c(">200", "0–10", "11–25", "26–100", "101–200")),
+    ASBH13  = factor(ASBH13, levels = c(5, 1, 2, 3, 4),
+                    labels = c(">200", "0–10", "11–25", "26–50", "51–100")),
+    ATBR16  = factor(ATBR16, levels = c(4, 1, 2, 3),
+                    labels = c(">60 minutes", "≤15 minutes", "16–30 minutes", "31–60 minutes"))
+  ) %>%
+  drop_na(any_of(c(plausible_vars, predictor_vars, group_var_name)))
+
+cat("Rows after drop_na() and factor recoding:", nrow(TUR_R2_clean), "\n")
+```
+
+## 6. Helper Function for Bayesian Multilevel LASSO
+
+```{r}
+###############################################################################
+# 6. CREATE A HELPER FUNCTION TO RUN BAYESIAN MULTILEVEL LASSO
+###############################################################################
+run_bayesian_lasso_pipeline <- function(df, outcome_var, predictor_vars,
+                                        mcmc_chains = 2, mcmc_iter = 2000,
+                                        mcmc_warmup = 1000, mcmc_seed = 123,
+                                        prior_scale = 1, autoscale_prior = TRUE,
+                                        group_var = group_var_name) {
+  df_sub <- df %>% dplyr::filter(!is.na(.data[[outcome_var]]))
+  y_check <- df_sub[[outcome_var]]
+  if (length(unique(y_check)) < 2 || var(y_check, na.rm = TRUE) == 0) {
+    message("Skipping '", outcome_var, "' because it is constant or has insufficient variance.")
+    return(NULL)
+  }
+  if(nrow(df_sub) < (length(predictor_vars) + 10)){
+      message("Skipping '", outcome_var, "' due to insufficient observations (", nrow(df_sub), ") relative to predictors.")
+      return(NULL)
+  }
+  formula_str <- paste(outcome_var, "~", paste(predictor_vars, collapse = " + "),
+                       "+ (1 |", group_var, ")")
+  model_formula <- as.formula(formula_str)
+  message(paste("Fitting multilevel Bayesian LASSO for", outcome_var))
+  bayesian_lasso_fit <- tryCatch({
+    stan_glmer(
+      formula = model_formula,
+      data    = df_sub,
+      family  = gaussian(),
+      prior   = laplace(location = 0, scale = prior_scale, autoscale = autoscale_prior),
+      chains  = mcmc_chains, iter = mcmc_iter, warmup = mcmc_warmup,
+      seed    = mcmc_seed, refresh = 0
+    )
+  }, error = function(e) {
+    message("Error fitting stan_glmer for '", outcome_var, "': ", e$message)
+    return(NULL)
+  })
+  if (is.null(bayesian_lasso_fit)) return(NULL)
+  tidy_results <- broom.mixed::tidy(bayesian_lasso_fit, effects = "fixed", conf.int = TRUE)
+  tidy_results <- tidy_results[tidy_results$term != "(Intercept)", ]
+  factor_vars  <- predictor_vars[sapply(df_sub[predictor_vars], is.factor)]
+  numeric_vars <- setdiff(predictor_vars, factor_vars)
+  table_rows <- list()
+  for (fv in factor_vars) {
+    if(!(fv %in% names(df_sub))) next
+    ref_level <- levels(df_sub[[fv]])[1]
+    table_rows[[length(table_rows) + 1]] <- data.frame(
+      Variable = fv, Category = paste("Ref:", ref_level), Estimate = 0,
+      CI_Low = NA, CI_High = NA, Std_Error = NA, stringsAsFactors = FALSE
+    )
+    other_levels <- levels(df_sub[[fv]])[-1]
+    for (lvl in other_levels) {
+      expected_term_name_R <- paste0(fv, make.names(lvl))
+      expected_term_name_asis <- paste0(fv, lvl)
+      matched_row <- tidy_results[tidy_results$term == expected_term_name_R | tidy_results$term == expected_term_name_asis, ]
+      if (nrow(matched_row) == 1) {
+        table_rows[[length(table_rows) + 1]] <- data.frame(
+          Variable = fv, Category = lvl,
+          Estimate = round(matched_row$estimate, 3),
+          CI_Low  = round(matched_row$conf.low, 3),
+          CI_High = round(matched_row$conf.high, 3),
+          Std_Error = round(matched_row$std.error, 3),
+          stringsAsFactors = FALSE
+        )
+      } else {
+        cat("Warning: Could not precisely match term for factor '", fv, "' level '", lvl, "'.\n", sep="")
+        table_rows[[length(table_rows) + 1]] <- data.frame(
+          Variable = fv, Category = lvl,
+          Estimate = NA, CI_Low = NA, CI_High = NA, Std_Error = NA,
+          stringsAsFactors = FALSE
+        )
+      }
+    }
+  }
+  for (nv in numeric_vars) {
+    matched_row <- tidy_results[tidy_results$term == nv, ]
+    if (nrow(matched_row) == 1) {
+      table_rows[[length(table_rows) + 1]] <- data.frame(
+        Variable = nv, Category = "Numeric",
+        Estimate = round(matched_row$estimate, 3),
+        CI_Low  = round(matched_row$conf.low, 3),
+        CI_High = round(matched_row$conf.high, 3),
+        Std_Error = round(matched_row$std.error, 3),
+        stringsAsFactors = FALSE
+      )
+    } else {
+      cat("Warning: Could not find numeric predictor '", nv, "' in model results.\n", sep="")
+      table_rows[[length(table_rows) + 1]] <- data.frame(
+        Variable = nv, Category = "(Not in model output)",
+        Estimate = NA, CI_Low = NA, CI_High = NA, Std_Error = NA,
+        stringsAsFactors = FALSE
+      )
+    }
+  }
+  if (length(table_rows) == 0) {
+      final_table <- data.frame(Variable=character(), Category=character(), Estimate=numeric(), CI_Low=numeric(), CI_High=numeric(), Std_Error=numeric())
+  } else {
+      final_table <- do.call(rbind, table_rows)
+  }
+  list(outcome_var = outcome_var,
+       bayesian_lasso_fit = bayesian_lasso_fit,
+       tidy_results = tidy_results,
+       final_table = final_table)
+}
+```
+
+## 7. Loop Over Plausible Values and Print Results
+
+```{r}
+###############################################################################
+# 7. LOOP OVER MULTIPLE OUTCOMES & PRINT RESULTS (Using Bayesian LASSO)
+###############################################################################
+bayesian_results_list <- list()
+bayesian_plots_list <- list()
+
+MCMC_ITER   <- 3000
+MCMC_WARMUP <- 1500
+MCMC_CHAINS <- 3
+
+SELECTED_PRIOR_SCALE <- 1
+AUTOSCALE_PRIOR_SETTING <- TRUE
+
+for (yvar in plausible_vars) {
+  cat("\n------------------------------------------\n")
+  cat("Running Bayesian multilevel LASSO pipeline for outcome:", yvar, "\n")
+
+  pipeline_res_bayesian <- run_bayesian_lasso_pipeline(
+    df             = TUR_R2_clean,
+    outcome_var    = yvar,
+    predictor_vars = predictor_vars,
+    mcmc_chains    = MCMC_CHAINS,
+    mcmc_iter      = MCMC_ITER,
+    mcmc_warmup    = MCMC_WARMUP,
+    mcmc_seed      = 123,
+    prior_scale    = SELECTED_PRIOR_SCALE,
+    autoscale_prior = AUTOSCALE_PRIOR_SETTING,
+    group_var      = group_var_name
+  )
+
+  if (!is.null(pipeline_res_bayesian)) {
+    bayesian_results_list[[yvar]] <- pipeline_res_bayesian
+    cat("Bayesian multilevel LASSO model fitted for", yvar, "\n")
+    cat("Summary of coefficients (from broom.mixed::tidy):\n")
+    print(head(pipeline_res_bayesian$tidy_results))
+    cat("\nFinal Table for Bayesian LASSO, Outcome:", yvar, ":\n")
+    if (nrow(pipeline_res_bayesian$final_table) > 0) {
+      kbl(pipeline_res_bayesian$final_table,
+          caption = paste("Bayesian LASSO Results for", yvar),
+          col.names = c("Variable", "Category", "Estimate", "95% CI Low", "95% CI High", "Std. Error (Posterior SD)"),
+          booktabs  = TRUE, format = "html") %>%
+        kable_styling(full_width = FALSE) %>% print()
+    } else {
+      cat("No results to display in the final table for", yvar, ".\n")
+    }
+    cat("\nGenerating plots for Bayesian LASSO, Outcome:", yvar, ":\n")
+    current_fit <- pipeline_res_bayesian$bayesian_lasso_fit
+    current_tidy_results <- pipeline_res_bayesian$tidy_results
+    if(nrow(current_tidy_results) > 0) {
+        coef_plot <- plot(current_fit, plotfun = "areas", pars = current_tidy_results$term,
+                          prob = 0.95, prob_outer = 1) +
+          ggtitle(paste("Posterior Medians & 95% Credible Intervals for", yvar)) +
+          theme_minimal(base_size = 10) +
+          theme(axis.text.y = element_text(size = rel(0.8)))
+        print(coef_plot)
+        bayesian_plots_list[[paste0(yvar, "_coef_plot")]] <- coef_plot
+    } else {
+        cat("No coefficients (excluding intercept) to plot for", yvar, "\n")
+    }
+  } else {
+     cat("Skipped Bayesian LASSO for", yvar, "due to issues mentioned above.\n")
+  }
+}
+
+cat("\nAll Bayesian LASSO analyses done! Check 'bayesian_results_list' for stored models and tables, and 'bayesian_plots_list' for stored plots.\n")
+```
+
+## 8. Detailed Model Inspection for One Outcome
+
+```{r}
+###############################################################################
+# 8. DETAILED MODEL INSPECTION (MULTILEVEL)
+###############################################################################
+first_successful_outcome <- names(bayesian_results_list)[1]
+
+if (!is.null(first_successful_outcome) && !is.null(bayesian_results_list[[first_successful_outcome]])) {
+  cat("\n--- Detailed analysis for outcome:", first_successful_outcome, "---\n")
+  model_to_inspect <- bayesian_results_list[[first_successful_outcome]]$bayesian_lasso_fit
+  tidy_results_inspect <- bayesian_results_list[[first_successful_outcome]]$tidy_results
+  # 1. Full summary including MCMC diagnostics
+  cat("\n1. Model Summary (check Rhat ~ 1, n_eff adequate):\n")
+  print(summary(model_to_inspect))
+  # 2. Trace plots for a few parameters
+  if (nrow(tidy_results_inspect) > 0) {
+    params_to_trace <- head(tidy_results_inspect$term, min(3, nrow(tidy_results_inspect)))
+    if (length(params_to_trace) > 0) {
+      cat("\n2. Trace plots for parameters:", paste(params_to_trace, collapse=", "), "\n")
+      trace_plot <- mcmc_trace(model_to_inspect, pars = params_to_trace) +
+        ggtitle(paste("Trace Plots for", first_successful_outcome, "(Selected Predictors)"))
+      print(trace_plot)
+      bayesian_plots_list[[paste0(first_successful_outcome, "_trace_plot")]] <- trace_plot
+    }
+  }
+  # 3. Posterior density plots for a few parameters
+  if (nrow(tidy_results_inspect) > 0) {
+    params_to_plot_density <- head(tidy_results_inspect$term, min(3, nrow(tidy_results_inspect)))
+    if (length(params_to_plot_density) > 0) {
+      cat("\n3. Posterior density plots for parameters:", paste(params_to_plot_density, collapse=", "), "\n")
+      density_plot <- mcmc_dens_overlay(model_to_inspect, pars = params_to_plot_density) +
+        ggtitle(paste("Posterior Densities for", first_successful_outcome, "(Selected Predictors)"))
+      print(density_plot)
+      bayesian_plots_list[[paste0(first_successful_outcome, "_density_plot")]] <- density_plot
+    }
+  }
+  # 4. Posterior predictive check (density overlay)
+  cat("\n4. Posterior predictive check (density overlay):\n")
+  y_actual <- model_to_inspect$y
+  y_pred_posterior <- posterior_predict(model_to_inspect)
+  ppc_plot <- ppc_dens_overlay(y_actual, y_pred_posterior[1:min(50, nrow(y_pred_posterior)), ]) +
+    ggtitle(paste("Posterior Predictive Check for", first_successful_outcome))
+  print(ppc_plot)
+  bayesian_plots_list[[paste0(first_successful_outcome, "_ppc_dens_plot")]] <- ppc_plot
+  # 5. Probability of Direction (PD)
+  cat("\n5. Probability of direction (PD) for coefficients:\n")
+  pd_results <- p_direction(model_to_inspect)
+  print(pd_results)
+  # 6. Scatter plot of posterior means vs SD
+  if (nrow(tidy_results_inspect) > 0) {
+    cat("\n6. Scatter plot of posterior means vs SD:\n")
+    scatter_plot_custom <- ggplot(tidy_results_inspect, aes(x = estimate, y = std.error)) +
+      geom_point() +
+      geom_text(aes(label = term), vjust = -0.5, size = 3, check_overlap = TRUE) +
+      labs(title = paste("Posterior Mean vs SD for", first_successful_outcome),
+           x = "Posterior Mean (Estimate)", y = "Posterior Standard Deviation") +
+      theme_bw()
+    print(scatter_plot_custom)
+    bayesian_plots_list[[paste0(first_successful_outcome, "_mean_vs_sd_plot")]] <- scatter_plot_custom
+  }
+} else {
+  cat("\nNo successful models to generate detailed plots.\n")
+}
+```
+
+## 9. Model Comparison Plot Across Outcomes
+
+```{r}
+###############################################################################
+# 9. MODEL COMPARISON PLOT ACROSS OUTCOMES
+###############################################################################
+all_coef_summary <- list()
+for (y_var_name in names(bayesian_results_list)) {
+  res <- bayesian_results_list[[y_var_name]]$tidy_results
+  res$outcome_model <- y_var_name
+  all_coef_summary[[y_var_name]] <- res
+}
+if (length(all_coef_summary) > 0) {
+  combined_coef_df <- do.call(rbind, all_coef_summary)
+  rownames(combined_coef_df) <- NULL
+  predictor_to_compare <- combined_coef_df$term[1]
+  cat(paste("\nComparing coefficient for predictor:", predictor_to_compare, "across outcome models.\n"))
+  coef_subset_for_plot <- combined_coef_df[combined_coef_df$term == predictor_to_compare, ]
+  if(nrow(coef_subset_for_plot) > 0){
+      comparison_plot <- ggplot(coef_subset_for_plot,
+                                aes(x = outcome_model, y = estimate, ymin = conf.low, ymax = conf.high)) +
+        geom_pointrange(size = 0.8) +
+        geom_hline(yintercept = 0, linetype = "dashed", color = "red") +
+        coord_flip() +
+        labs(title = paste("Comparison of Coefficient for:", predictor_to_compare),
+             x = "Outcome Variable Model",
+             y = "Posterior Median & 95% Credible Interval") +
+        theme_minimal(base_size = 12) +
+        theme(axis.text.y = element_text(size = rel(0.9)))
+      print(comparison_plot)
+      bayesian_plots_list[[paste0("comparison_", gsub("[^A-Za-z0-9]", "_", predictor_to_compare))]] <- comparison_plot
+  } else {
+      cat("Predictor '", predictor_to_compare, "' not found in any model results for comparison plot.\n")
+  }
+} else {
+  cat("No successful model results available to generate comparison plots.\n")
+}
+```
+
+## 10. Pooling Results Across Plausible Values
+
+Pool posterior draws across plausible values to obtain combined estimates, credible intervals and PD values for each predictor.
+
+```{r}
+###############################################################################
+# 10. POOLING RESULTS ACROSS PLAUSIBLE VALUES
+###############################################################################
+cat("\n------------------------------------------\n")
+cat("SECTION 10: POOLING RESULTS ACROSS PLAUSIBLE VALUES\n")
+cat("------------------------------------------\n")
+if (length(bayesian_results_list) == 0) {
+  cat("No results in 'bayesian_results_list' to pool.\n")
+} else {
+  successful_pv_models <- names(bayesian_results_list)
+  cat("Pooling results from the following PV models:", paste(successful_pv_models, collapse=", "), "\n")
+  coef_names <- names(fixef(bayesian_results_list[[successful_pv_models[1]]]$bayesian_lasso_fit))
+  coef_names <- coef_names[coef_names != "(Intercept)"]
+  pooled_posterior_summary_list <- list()
+  for (coef_name in coef_names) {
+    all_draws_for_coef <- c()
+    for (pv_model_name in successful_pv_models) {
+      current_model_fit <- bayesian_results_list[[pv_model_name]]$bayesian_lasso_fit
+      draws_df <- as_draws_df(current_model_fit)
+      if (!is.null(draws_df) && coef_name %in% names(draws_df)) {
+        all_draws_for_coef <- c(all_draws_for_coef, draws_df[[coef_name]])
+      }
+    }
+    if (length(all_draws_for_coef) > 0) {
+      summary_stats <- describe_posterior(all_draws_for_coef, ci = 0.95, test = c("pd"))
+      pooled_posterior_summary_list[[coef_name]] <- data.frame(
+        Term        = coef_name,
+        Median      = round(summary_stats$Median, 4),
+        CI_Low      = round(summary_stats$CI_low, 4),
+        CI_High     = round(summary_stats$CI_high, 4),
+        PD          = round(summary_stats$pd, 4),
+        Posterior_SD = round(sd(all_draws_for_coef), 4)
+      )
+    }
+  }
+  if (length(pooled_posterior_summary_list) > 0) {
+    final_pooled_summary_df <- do.call(rbind, pooled_posterior_summary_list)
+    rownames(final_pooled_summary_df) <- NULL
+    cat("\n--- Final Pooled Bayesian LASSO Results Across All Plausible Values ---\n")
+    kbl(
+      final_pooled_summary_df,
+      caption   = "Pooled Bayesian LASSO Results Across Plausible Values",
+      col.names = c("Predictor Term", "Median Estimate", "95% CI Low", "95% CI High",
+                    "Prob. of Direction (PD)", "Posterior SD"),
+      booktabs  = TRUE,
+      format    = "html" ) %>%
+      kable_styling(full_width = FALSE) %>% print()
+    bayesian_results_list["_pooled_summary_"] <- list(final_pooled_summary_df)
+    pooled_plot_df <- final_pooled_summary_df %>%
+                      mutate(term = Term, estimate = Median,
+                             conf.low = CI_Low, conf.high = CI_High)
+    pooled_coef_plot <- ggplot(pooled_plot_df, aes(x = estimate, y = reorder(term, estimate))) +
+      geom_pointrange(aes(xmin = conf.low, xmax = conf.high), size=0.5) +
+      geom_vline(xintercept = 0, linetype = "dashed", color = "red") +
+      labs(title = "Pooled Posterior Medians & 95% CIs Across Plausible Values",
+           x = "Coefficient Estimate (Posterior Median)",
+           y = "Predictor Term") +
+      theme_minimal(base_size = 10) +
+      theme(axis.text.y = element_text(size=rel(0.9)))
+    print(pooled_coef_plot)
+    bayesian_plots_list["_pooled_coef_plot_"] <- pooled_coef_plot
+  } else {
+    cat("Could not generate pooled summary table as no coefficients were processed.\n")
+  }
+}
+```
+
+## 11. Plot of Probability of Direction (PD) for Pooled Coefficients
+
+Visualise the probability of direction for each pooled coefficient.
+
+```{r}
+###############################################################################
+# 11. PLOT OF PROBABILITY OF DIRECTION (PD) FOR POOLED COEFFICIENTS
+###############################################################################
+cat("\n------------------------------------------\n")
+cat("SECTION 11: PLOT OF PROBABILITY OF DIRECTION (PD) FOR POOLED COEFFICIENTS\n")
+cat("------------------------------------------\n")
+if (!is.null(bayesian_results_list[["_pooled_summary_"]])) {
+  pooled_summary_for_pd_plot <- bayesian_results_list[["_pooled_summary_"]]
+  pd_plot <- ggplot(pooled_summary_for_pd_plot, aes(x = PD, y = reorder(Term, PD))) +
+    geom_point(aes(color = Median), size = 3) +
+    geom_vline(xintercept = 0.95, linetype = "dashed", color = "blue") +
+    geom_vline(xintercept = 0.50, linetype = "dotted", color = "grey") +
+    scale_color_gradient2(low = "red", mid = "grey", high = "green", midpoint = 0) +
+    labs(title = "Probability of Direction (PD) for Pooled Coefficients",
+         subtitle = "Dashed line at PD = 0.95 (strong evidence for direction)",
+         x = "Probability of Direction (PD)",
+         y = "Predictor Term",
+         color = "Median Coef.") +
+    theme_minimal(base_size = 10) +
+    theme(axis.text.y = element_text(size=rel(0.8)))
+  print(pd_plot)
+  bayesian_plots_list[["_pooled_pd_plot_"]] <- pd_plot
+} else {
+  cat("Pooled summary results not found. Skipping PD plot.\n")
+}
+```
+
+## 12. Region of Practical Equivalence (ROPE) Analysis
+
+Evaluate practical significance by calculating the percentage of the pooled posterior within a ROPE of ±0.1. Display summary and a bar plot.
+
+```{r}
+###############################################################################
+# 12. REGION OF PRACTICAL EQUIVALENCE (ROPE) ANALYSIS
+###############################################################################
+cat("\n------------------------------------------\n")
+cat("SECTION 12: REGION OF PRACTICAL EQUIVALENCE (ROPE) ANALYSIS\n")
+cat("------------------------------------------\n")
+if (!is.null(bayesian_results_list[["_pooled_summary_"]])) {
+  ROPE_RANGE <- c(-0.1, 0.1)
+  cat(paste0("Using ROPE range: [", ROPE_RANGE[1], ", ", ROPE_RANGE[2], "]\n"))
+  pooled_rope_summary_list <- list()
+  coef_names_for_rope <- bayesian_results_list[["_pooled_summary_"]]$Term
+  for (coef_name in coef_names_for_rope) {
+    all_draws_for_coef <- c()
+    for (pv_model_name in names(bayesian_results_list)[!grepl("^_", names(bayesian_results_list))]) {
+      current_model_fit <- bayesian_results_list[[pv_model_name]]$bayesian_lasso_fit
+      draws_df <- as_draws_df(current_model_fit)
+      if (!is.null(draws_df) && coef_name %in% names(draws_df)) {
+        all_draws_for_coef <- c(all_draws_for_coef, draws_df[[coef_name]])
+      }
+    }
+    if (length(all_draws_for_coef) > 0) {
+      desc_post_for_rope <- describe_posterior(all_draws_for_coef, ci = 0.95, test=NULL)
+      rope_obj_for_stats <- rope(all_draws_for_coef, range = ROPE_RANGE, ci = 0.95)
+      current_rope_summary <- data.frame(
+        Term = coef_name,
+        Median = round(desc_post_for_rope$Median, 4),
+        CI_Low = round(desc_post_for_rope$CI_low, 4),
+        CI_High = round(desc_post_for_rope$CI_high, 4),
+        ROPE_Percentage = round(rope_obj_for_stats$ROPE_Percentage * 100, 2)
+      )
+      pooled_rope_summary_list[[coef_name]] <- current_rope_summary
+    }
+  }
+  if (length(pooled_rope_summary_list) > 0) {
+    final_pooled_rope_df <- do.call(rbind, pooled_rope_summary_list)
+    rownames(final_pooled_rope_df) <- NULL
+    cat("\n--- Summary of Percentage of Posterior in ROPE for Pooled Coefficients ---\n")
+    kbl(
+      final_pooled_rope_df[, c("Term", "Median", "ROPE_Percentage")],
+      caption   = paste0("Median Estimate and Percentage of Pooled Posterior in ROPE (", ROPE_RANGE[1], ", ", ROPE_RANGE[2], ")"),
+      col.names = c("Predictor Term", "Median Estimate", "% in ROPE"),
+      booktabs  = TRUE,
+      format    = "html"
+    ) %>%
+      kable_styling(full_width = FALSE) %>% print()
+    bayesian_results_list[["_pooled_rope_summary_"]] <- final_pooled_rope_df
+    rope_percentage_plot <- ggplot(final_pooled_rope_df, aes(x = ROPE_Percentage, y = reorder(Term, ROPE_Percentage))) +
+                              geom_bar(stat="identity", fill="skyblue") +
+                              geom_vline(xintercept = 95, linetype = "dashed", color = "blue") +
+                              labs(title = "Percentage of Pooled Posterior in ROPE",
+                                   subtitle = paste0("ROPE range: [", ROPE_RANGE[1], ", ", ROPE_RANGE[2], "]"),
+                                   x = "% of Posterior in ROPE",
+                                   y = "Predictor Term") +
+                              theme_minimal(base_size = 10) +
+                              theme(axis.text.y = element_text(size=rel(0.8)))
+    print(rope_percentage_plot)
+    bayesian_plots_list[["_pooled_rope_percentage_plot_"]] <- rope_percentage_plot
+  } else {
+    cat("Could not generate ROPE summary table.\n")
+  }
+} else {
+  cat("Pooled summary results not found. Skipping ROPE analysis.\n")
+}
+```
+
+## 13. Shrinkage Visualisation Plot (Multilevel)
+
+Compare the multilevel Bayesian LASSO to a non‑regularised multilevel model for one plausible value.
+
+```{r}
+###############################################################################
+# 13. SHRINKAGE VISUALIZATION PLOT
+###############################################################################
+first_pv_name_for_shrinkage <- names(bayesian_results_list)[!grepl("^_", names(bayesian_results_list))][1]
+if (!is.null(first_pv_name_for_shrinkage) && !is.null(TUR_R2_clean) &&
+    !is.null(bayesian_results_list[[first_pv_name_for_shrinkage]])) {
+  cat(paste("Fitting a non-LASSO Bayesian multilevel model for PV:", first_pv_name_for_shrinkage, "for shrinkage comparison.\n"))
+  df_sub_shrinkage <- TUR_R2_clean %>%
+                        dplyr::filter(!is.na(.data[[first_pv_name_for_shrinkage]]))
+  formula_str_shrinkage <- paste(first_pv_name_for_shrinkage, "~", paste(predictor_vars, collapse = " + "),
+                                 "+ (1 |", group_var_name, ")")
+  model_formula_shrinkage <- as.formula(formula_str_shrinkage)
+  run_non_lasso <- TRUE
+  if(nrow(df_sub_shrinkage) < (length(predictor_vars) + 10)) {
+      message("Skipping non-LASSO model due to insufficient observations for comparison.")
+      run_non_lasso <- FALSE
+  }
+  if(run_non_lasso){
+      non_lasso_fit <- tryCatch({
+        stan_glmer(
+          formula = model_formula_shrinkage,
+          data    = df_sub_shrinkage,
+          family  = gaussian(),
+          chains  = MCMC_CHAINS, iter = MCMC_ITER, warmup = MCMC_WARMUP,
+          seed    = 12345, refresh = 0
+        )
+      }, error = function(e) { message("Error fitting non-LASSO model: ", e$message); return(NULL) })
+      lasso_fit_for_comparison <- bayesian_results_list[[first_pv_name_for_shrinkage]]$bayesian_lasso_fit
+      if (!is.null(non_lasso_fit) && !is.null(lasso_fit_for_comparison)) {
+        tidy_non_lasso <- broom.mixed::tidy(non_lasso_fit, effects = "fixed", conf.int = TRUE) %>%
+                            filter(term != "(Intercept)") %>%
+                            select(term, estimate_non_lasso = estimate,
+                                   conf.low_non_lasso  = conf.low,
+                                   conf.high_non_lasso = conf.high)
+        tidy_lasso_comp  <- broom.mixed::tidy(lasso_fit_for_comparison, effects = "fixed", conf.int = TRUE) %>%
+                             filter(term != "(Intercept)") %>%
+                             select(term, estimate_lasso = estimate,
+                                    conf.low_lasso  = conf.low,
+                                    conf.high_lasso = conf.high)
+        comparison_df <- inner_join(tidy_non_lasso, tidy_lasso_comp, by = "term")
+        shrinkage_plot <- ggplot(comparison_df, aes(x = estimate_non_lasso, y = estimate_lasso, label=term)) +
+          geom_point(color = "blue") +
+          geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "red") +
+          geom_text(aes(label=term), hjust=0, vjust=-0.5, size=2.5, check_overlap = TRUE) +
+          labs(title = paste("Shrinkage Comparison for PV:", first_pv_name_for_shrinkage),
+               subtitle = "Multilevel Bayesian LASSO vs Non-Regularised Bayesian Model",
+               x = "Coefficient Estimate (Non-Regularised)",
+               y = "Coefficient Estimate (Bayesian LASSO)") +
+          theme_minimal(base_size = 10) + coord_equal()
+        print(shrinkage_plot)
+        bayesian_plots_list[["_shrinkage_plot_"]] <- shrinkage_plot
+      } else {
+        cat("Could not generate shrinkage comparison plot; one or both models failed to fit.\n")
+      }
+  }
+} else {
+  cat("Data, first PV name, or its corresponding result not available for shrinkage plot comparison.\n")
+}
+```
+
+```{r}
+compute_bayesian_icc <- function(fit, group = "IDSCHOOL") {
+  draws <- as_draws_df(fit)  # extract posterior draws
+  
+  # Random intercept variance (check exact column name)
+  rand_var_name <- paste0("Sigma[", group, ":(Intercept),(Intercept)]")
+  if (!rand_var_name %in% names(draws)) {
+    stop("Could not find random intercept variance: ", rand_var_name)
+  }
+  school_var <- draws[[rand_var_name]]
+  
+  # Residual variance (need to square sigma)
+  if ("sigma" %in% names(draws)) {
+    resid_var <- draws[["sigma"]] ^ 2
+  } else {
+    stop("Could not find residual SD 'sigma' in draws")
+  }
+  
+  # Compute ICC for each posterior draw
+  icc_draws <- school_var / (school_var + resid_var)
+  
+  # Summarize posterior distribution
+  summary <- c(
+    median = median(icc_draws),
+    ci_low = quantile(icc_draws, 0.025),
+    ci_high = quantile(icc_draws, 0.975)
+  )
+  
+  list(icc_draws = icc_draws, summary = summary)
+}
+
+
+```
+
+```{r}
+icc_result <- compute_bayesian_icc(bayesian_results_list[["ASRREA01"]]$bayesian_lasso_fit)
+print(icc_result$summary)
+
+```
+
+```{r}
+icc_results_all <- lapply(plausible_vars, function(yvar) {
+  compute_bayesian_icc(bayesian_results_list[[yvar]]$bayesian_lasso_fit)$summary
+})
+
+names(icc_results_all) <- plausible_vars
+print(icc_results_all)
+
+```
+
+```{r}
+# Extract medians only
+icc_medians <- sapply(icc_results_all, function(x) x["median"])
+
+mean_icc <- mean(icc_medians)
+range_icc <- range(icc_medians)
+
+print(paste0("Average ICC = ", round(mean_icc, 3),
+             " (range: ", round(range_icc[1], 3), " – ", round(range_icc[2], 3), ")"))
+
+```
+
+```{r}
+# ============================================================
+# PIRLS 2021 Türkiye: Stability-aware Bayesian Lasso rerun
+# Updated for your TUR_R.xlsx columns
+# ============================================================
+
+# ---- packages
+req <- c("readxl","dplyr","purrr","stringr","tibble","ggplot2",
+         "rstanarm","broom.mixed","rsample")
+need <- req[!sapply(req, requireNamespace, quietly = TRUE)]
+if (length(need)) install.packages(need, repos = "https://cloud.r-project.org")
+invisible(lapply(req, library, character.only = TRUE))
+
+# ---- load data
+dat <- readxl::read_excel("TUR_R.xlsx") |> 
+  dplyr::mutate(
+    IDSCHOOL = as.factor(IDSCHOOL),
+    # ASBG01 looks 1: girl, 2: boy in PIRLS. Keep as factor or make boy=1.
+    ASBG01 = dplyr::case_when(
+      ASBG01 == 2 ~ 1,
+      ASBG01 == 1 ~ 0,
+      TRUE ~ NA_real_
+    )
+  )
+
+# ---- core variables detected from your file
+pv_vars <- c("ASRREA01","ASRREA02","ASRREA03","ASRREA04","ASRREA05")
+weight_var <- "TCHWGT"         # student weight not present, using TCHWGT from your file
+jk_zone <- "JKZONE"
+jk_rep  <- "JKREP"
+school_id <- "IDSCHOOL"
+
+stopifnot(all(pv_vars %in% names(dat)))
+stopifnot(all(c(weight_var, jk_zone, jk_rep, school_id) %in% names(dat)))
+
+# ---- predictors present in your extract
+candidate_preds <- c("ASBG01","ACBG03A","ACBG03B","ASDGSLR","ASDG05S","ASDHSES")
+preds <- candidate_preds[candidate_preds %in% names(dat)]
+if (length(preds) == 0) stop("No predictors found. Double check column names.")
+
+# ---- build JK2 replicate weights from JKZONE and JKREP
+# one replicate per unique zone:
+zones <- sort(unique(dat[[jk_zone]]))
+R <- length(zones)
+
+W_base <- dat[[weight_var]]
+# replicate weights matrix: columns = replicates
+rep_w <- matrix(W_base, nrow = nrow(dat), ncol = R, byrow = FALSE)
+for (j in seq_along(zones)) {
+  z <- zones[j]
+  in_zone <- dat[[jk_zone]] == z
+  # JKREP is 0 or 1 in your file. Set half-sample 1 to double, the other to zero.
+  rep_w[ in_zone & dat[[jk_rep]] == 1, j] <- 2 * W_base[ in_zone & dat[[jk_rep]] == 1]
+  rep_w[ in_zone & dat[[jk_rep]] == 0, j] <- 0
+  # outside the zone: unchanged
+}
+
+# scale and rscales for JK2 variance
+jk2_scale  <- 0.5
+jk2_rscale <- rep(1, R)
+
+# --- ensure clean rows so y, predictors, and weights align
+keep_cols <- c(pv_vars, preds, weight_var, school_id, jk_zone, jk_rep)
+dat_clean <- dat |> dplyr::filter(dplyr::if_all(dplyr::all_of(keep_cols), ~ !is.na(.)))
+# after you create dat_clean and w_base:
+dat_w <- dat_clean
+dat_w$.w <- w_base
+
+# safety: make sure weights are numeric and positive
+w_base <- as.numeric(dat_clean[[weight_var]])
+stopifnot(length(w_base) == nrow(dat_clean))
+stopifnot(all(is.finite(w_base)))
+# if any zeros, nudge very small to avoid issues
+w_base[w_base <= 0] <- min(w_base[w_base > 0], na.rm = TRUE) * 1e-6
+
+make_formula <- function(y, preds, group) {
+  as.formula(sprintf("%s ~ 0 + %s + (1 | %s)", y, paste(preds, collapse = " + "), group))
+}
+
+fit_blasso <- function(df, y) {
+  rstanarm::stan_glmer(
+    formula = make_formula(y, preds, school_id),
+    data = df,
+    family = gaussian(),
+    prior = rstanarm::laplace(scale = 0.5),
+    prior_intercept = rstanarm::normal(0, 5),
+    chains = 4, iter = 2000, seed = 2021,
+    weights = .w,        # important: column name that exists in df
+    adapt_delta = 0.95
+  )
+}
+
+
+message("Fitting base models across plausible values with weight: ", weight_var)
+fits_base <- lapply(pv_vars, function(pv) fit_blasso(dat_w, pv))
+names(fits_base) <- pv_vars
+
+
+# ---- tidy and pool across PVs
+tidy_one <- function(fit) {
+  broom.mixed::tidy(fit, effects = "fixed", conf.int = TRUE) |>
+    dplyr::filter(term %in% preds)
+}
+tab_pv <- purrr::map_dfr(names(fits_base), function(pv) {
+  tidy_one(fits_base[[pv]]) |> dplyr::mutate(pv = pv)
+})
+
+pool_pv <- tab_pv |>
+  dplyr::group_by(term) |>
+  dplyr::summarise(
+    median = median(estimate, na.rm = TRUE),
+    q025   = quantile(estimate, 0.025, na.rm = TRUE),
+    q975   = quantile(estimate, 0.975, na.rm = TRUE),
+    sign_consistency = mean(sign(estimate) == ifelse(median >= 0, 1, -1), na.rm = TRUE),
+    .groups = "drop"
+  )
+
+# ---- replicate stability: fast version
+# you can limit to a subset first if needed, then scale up
+message("Fitting replicate models. Replicates: ", R)
+# replicate weights matrix rep_w should be built on dat_clean rows already
+# now make one data frame per replicate with its own .w column
+
+fit_rep_for_pv <- function(pv) {
+  lapply(seq_len(ncol(rep_w)), function(j) {
+    dfj <- dat_clean
+    dfj$.w <- rep_w[, j]
+    fit_blasso(dfj, pv)
+  })
+}
+
+fits_rep <- lapply(pv_vars, fit_rep_for_pv)
+names(fits_rep) <- pv_vars
+
+# ---- inclusion stability summary across PV x replicates
+summ_one_fit <- function(fit) {
+  sm <- broom.mixed::tidy(fit, effects = "fixed", conf.int = TRUE) |>
+    dplyr::filter(term %in% preds) |>
+    dplyr::mutate(includes_zero = conf.low <= 0 & conf.high >= 0)
+  sm
+}
+
+stab <- purrr::imap_dfr(fits_rep, function(rep_list, pv) {
+  purrr::map_dfr(seq_along(rep_list), function(j) {
+    summ_one_fit(rep_list[[j]]) |> dplyr::mutate(pv = pv, rep = j)
+  })
+})
+
+stab_summary <- stab |>
+  dplyr::group_by(term) |>
+  dplyr::summarise(
+    inclusion_rate = mean(!includes_zero),
+    median_coef    = median(estimate, na.rm = TRUE),
+    .groups = "drop"
+  ) |>
+  dplyr::arrange(dplyr::desc(inclusion_rate))
+
+# ---- plot: inclusion stability heatmap
+ggplot(stab_summary, aes(x = reorder(term, inclusion_rate), y = inclusion_rate)) +
+  geom_col() +
+  coord_flip() +
+  labs(x = "Predictor", y = "Share of PV x replicate fits excluding 0",
+       title = "Inclusion stability across PVs and JK2 replicates")
+
+# ---- design-honest grouped CV by school with weights
+set.seed(123)
+cv <- rsample::group_vfold_cv(dat, group = !!rlang::sym(school_id), v = 5)
+
+w_rmse <- function(truth, pred, w) {
+  sqrt( sum(w * (truth - pred)^2, na.rm = TRUE) / sum(w, na.rm = TRUE) )
+}
+
+eval_model <- function(yvar, fit_fun) {
+  purrr::map_dfr(cv$splits, function(s) {
+    train <- rsample::analysis(s); test <- rsample::assessment(s)
+    m <- fit_fun(train, yvar, train[[weight_var]])
+    # posterior mean prediction
+    p <- posterior_predict(m, newdata = test) |> apply(2, mean)
+    tibble(rmse = w_rmse(test[[yvar]], p, test[[weight_var]]))
+  })
+}
+
+# Evaluate on the first PV for speed. Expand to all PVs if you want.
+cv_res <- eval_model(pv_vars[1], function(df, y, w) fit_blasso(df, y, w))
+cv_summary <- summarise(cv_res, mean_rmse = mean(rmse), sd_rmse = sd(rmse))
+
+# ---- outputs for manuscript
+list(
+  pooled_PV_table = pool_pv,
+  stability_table = stab_summary,
+  cv_summary_firstPV = cv_summary
+)
+
+```
+
+```{r}
+# ============================================================
+# PIRLS 2021 Türkiye: Stability-aware rerun
+# - Base Bayesian Lasso across PVs with school random intercept
+# - Pool fixed effects across PVs to CSV
+# - Fast replicate stability via glmnet, figure + CSV
+# - Grouped CV by school for PV1 (weighted RMSE)
+# ============================================================
+
+# ---- packages
+req <- c("readxl","dplyr","tibble","ggplot2","rstanarm",
+         "broom.mixed","glmnet","rsample","readr","tidyr","stringr","purrr")
+need <- req[!sapply(req, requireNamespace, quietly = TRUE)]
+if (length(need)) install.packages(need, repos = "https://cloud.r-project.org")
+invisible(lapply(req, library, character.only = TRUE))
+
+set.seed(2021)
+
+# ---- load data
+dat <- readxl::read_excel("TUR_R.xlsx")
+
+# ---- core columns
+pv_vars    <- c("ASRREA01","ASRREA02","ASRREA03","ASRREA04","ASRREA05")
+weight_var <- "TCHWGT"        # optional: if missing, unit weights will be used
+school_id  <- "IDSCHOOL"
+jk_zone    <- "JKZONE"
+jk_rep     <- "JKREP"         # not used below, but kept for completeness
+
+# ---- candidate predictors in your file
+candidate_preds <- c("ASBG01","ACBG03A","ACBG03B","ASDGSLR","ASDG05S","ASDHSES")
+preds <- intersect(candidate_preds, names(dat))
+if (length(preds) == 0) stop("No predictor columns found, check names in TUR_R.xlsx")
+
+# ---- sanity checks (weights optional)
+needed <- c(pv_vars, school_id, jk_zone)
+miss <- setdiff(needed, names(dat))
+if (length(miss)) stop("These required columns are missing: ", paste(miss, collapse=", "))
+
+# ---- light recodes
+dat <- dat |>
+  mutate(
+    !!school_id := as.factor(.data[[school_id]]),
+    ASBG01 = dplyr::case_when(ASBG01 == 2 ~ 1,
+                              ASBG01 == 1 ~ 0,
+                              TRUE ~ NA_real_)
+  )
+
+# ---- construct analysis frame with weights + standardized predictors
+w <- if (weight_var %in% names(dat)) dat[[weight_var]] else rep(1, nrow(dat))
+w <- w / mean(w, na.rm = TRUE)
+
+dat_w <- dat |>
+  mutate(.w = w) |>
+  mutate(across(all_of(preds), ~ as.numeric(scale(.)), .names = "z_{col}"))
+
+z_preds <- paste0("z_", preds)
+
+# ---- Stan sampler/priors tuned for stability (wider L1 and modest RE shrink)
+CHAINS  <- 4
+ITER    <- 2000
+WARMUP  <- 1000
+ADDELTA <- 0.97
+REFRESH <- 50
+
+re_prior   <- rstanarm::decov(regularization = 2)       # random intercept shrink
+beta_prior <- rstanarm::laplace(scale = 1)              # wider than 0.25
+
+make_formula <- function(y_col, z_preds, group) {
+  as.formula(sprintf("%s ~ 1 + %s + (1 | %s)",
+                     y_col, paste(z_preds, collapse = " + "), group))
+}
+
+fit_blasso_scaled <- function(df, pv_name) {
+  # keep only rows with all needed variables
+  y_raw <- df[[pv_name]]
+  keep <- is.finite(y_raw) & complete.cases(df[, c(".w", z_preds, school_id)])
+  df2  <- df[keep, , drop = FALSE]
+
+  # 1) standardize y for better sampler geometry
+  y_raw2    <- df2[[pv_name]]
+  y_mu      <- mean(y_raw2)
+  y_sd      <- stats::sd(y_raw2)
+  df2$.y    <- (y_raw2 - y_mu) / y_sd
+
+  # 2) fit on standardized y, standardized X
+  fit <- rstanarm::stan_glmer(
+    formula = make_formula(".y", z_preds, school_id),
+    data = df2, family = gaussian(),
+    prior = beta_prior,
+    prior_intercept = rstanarm::normal(0, 2),
+    prior_covariance = re_prior,
+    QR = TRUE,
+    chains = CHAINS, iter = ITER, warmup = WARMUP, cores = CHAINS,
+    seed = 2021, refresh = REFRESH, adapt_delta = ADDELTA,
+    control = list(max_treedepth = 12),
+    weights = .w
+  )
+
+  # 3) tidy fixed effects and back-transform to PIRLS points (per 1 SD in predictor)
+  fx <- broom.mixed::tidy(fit, effects = "fixed", conf.int = TRUE)
+  fx <- dplyr::filter(fx, term %in% z_preds)
+  fx <- dplyr::mutate(
+    fx,
+    estimate  = estimate  * y_sd,
+    conf.low  = conf.low  * y_sd,
+    conf.high = conf.high * y_sd,
+    term      = gsub("^z_", "", term),
+    pv        = pv_name,
+    y_sd = y_sd, y_mu = y_mu
+  )
+
+  list(fit = fit, fx = fx)
+}
+
+# ---- run PVs with scaling, save fits, then pool
+dir.create("fits", showWarnings = FALSE)
+fits_base <- list()
+rows <- list()
+
+for (pv in pv_vars) {
+  cat("\nFitting (scaled) ", pv, " ...\n")
+  res <- fit_blasso_scaled(dat_w, pv)
+  print(summary(res$fit))  # check R-hat/ESS
+  saveRDS(res$fit, file = file.path("fits", paste0("fit_", pv, "_scaled.rds")))
+  fits_base[[pv]] <- res$fit
+  rows[[pv]] <- res$fx
+}
+
+fx_by_pv <- bind_rows(rows) |>
+  select(pv, term, estimate, conf.low, conf.high)
+
+readr::write_csv(fx_by_pv, "results_fx_by_pv.csv")
+
+# ---- pool fixed effects across PVs (Rubin's rules)
+pool_pv <- function(df_all_pv) {
+  df_all_pv |>
+    group_by(term) |>
+    summarise(
+      M     = n(),
+      qbar  = mean(estimate),
+      Ubar  = mean(((conf.high - conf.low) / (2*1.96))^2),  # back out SE^2
+      B     = stats::var(estimate),
+      Tvar  = Ubar + (1 + 1/M) * B,
+      se    = sqrt(Tvar),
+      conf.low  = qbar - 1.96 * se,
+      conf.high = qbar + 1.96 * se,
+      .groups = "drop"
+    )
+}
+
+fx_pooled <- pool_pv(fx_by_pv)
+readr::write_csv(fx_pooled, "results_fx_pooled.csv")
+
+# ============================================================
+# Fast replicate stability via glmnet (leave-one-JKZONE-out)
+# ============================================================
+# We'll use PV1 for speed/consistency here; you can loop PVs if desired.
+
+pv_for_glmnet <- pv_vars[1]
+
+d_glm <- dat_w |>
+  filter(is.finite(.data[[pv_for_glmnet]])) |>
+  filter(complete.cases(across(all_of(c(".w", z_preds, school_id, jk_zone))))) |>
+  select(all_of(c(pv_for_glmnet, ".w", z_preds, school_id, jk_zone)))
+
+X_all <- as.matrix(d_glm[, z_preds, drop = FALSE])
+y_all <- d_glm[[pv_for_glmnet]]
+w_all <- d_glm$.w
+zones <- unique(d_glm[[jk_zone]])
+zones <- zones[is.finite(zones)]
+
+nonzero_counts <- setNames(rep(0L, length(z_preds)), z_preds)
+
+for (z in zones) {
+  tr <- d_glm[[jk_zone]] != z
+  Xtr <- X_all[tr, , drop = FALSE]
+  ytr <- y_all[tr]
+  wtr <- w_all[tr]
+
+  # inner CV for lambda, then take 1-SE for sparsity
+  cvfit <- glmnet::cv.glmnet(
+    x = Xtr, y = ytr, family = "gaussian",
+    weights = wtr, alpha = 1, nfolds = 5,
+    standardize = FALSE
+  )
+  co <- as.matrix(glmnet::coef.glmnet(cvfit, s = "lambda.1se"))
+  nz <- rownames(co)[which(co[,1] != 0)]
+  nz <- nz[nz %in% z_preds]  # ignore intercept
+  nonzero_counts[nz] <- nonzero_counts[nz] + 1L
+}
+
+stab_df <- tibble(
+  term      = gsub("^z_", "", names(nonzero_counts)),
+  selects   = as.integer(nonzero_counts),
+  n_reps    = length(zones),
+  freq      = selects / n_reps
+) |>
+  arrange(desc(freq))
+
+readr::write_csv(stab_df, "glmnet_stability_by_jkzone.csv")
+
+# Plot selection frequencies
+p_stab <- ggplot(stab_df, aes(x = reorder(term, freq), y = freq)) +
+  geom_col() +
+  coord_flip() +
+  labs(x = "Predictor (per 1 SD)", y = "Selection frequency",
+       title = paste0("glmnet L1 stability (leave-one-", jk_zone, "-out), ", pv_for_glmnet))
+ggsave("glmnet_stability_by_jkzone.png", p_stab, width = 7, height = 5, dpi = 300)
+
+# ============================================================
+# Grouped CV by school (PV1) -> weighted RMSE
+# ============================================================
+rmse_w <- function(truth, pred, w) {
+  sqrt(sum(w * (pred - truth)^2) / sum(w))
+}
+
+d_cv <- d_glm  # already complete cases for PV1
+folds <- rsample::group_vfold_cv(d_cv, group = school_id, v = 10)
+
+cv_res <- purrr::map_dfr(seq_len(length(folds$splits)), function(i) {
+  sp  <- folds$splits[[i]]
+  trd <- rsample::analysis(sp)
+  tsd <- rsample::assessment(sp)
+
+  Xtr <- as.matrix(trd[, z_preds, drop = FALSE])
+  ytr <- trd[[pv_for_glmnet]]
+  wtr <- trd$.w
+
+  Xts <- as.matrix(tsd[, z_preds, drop = FALSE])
+  yts <- tsd[[pv_for_glmnet]]
+  wts <- tsd$.w
+
+  cvfit <- glmnet::cv.glmnet(
+    x = Xtr, y = ytr, family = "gaussian",
+    weights = wtr, alpha = 1, nfolds = 5,
+    standardize = FALSE
+  )
+  pred <- as.numeric(predict(cvfit, newx = Xts, s = "lambda.1se"))
+  tibble(fold = i, rmse_w = rmse_w(yts, pred, wts))
+})
+
+readr::write_csv(cv_res, "grouped_cv_by_school_rmse_pv1.csv")
+
+cv_summary <- cv_res |>
+  summarise(mean_rmse = mean(rmse_w), sd_rmse = sd(rmse_w), n = n())
+print(cv_summary)
+
+# ============================================================
+# Outputs written:
+# - fits/fit_ASRREA0k_scaled.rds (k = 1..5)
+# - results_fx_by_pv.csv
+# - results_fx_pooled.csv
+# - glmnet_stability_by_jkzone.csv
+# - glmnet_stability_by_jkzone.png
+# - grouped_cv_by_school_rmse_pv1.csv
+# ============================================================
+
+```
+
+```{r}
+# ============================================================
+# PIRLS 2021 Türkiye — Stability-aware rerun (final script)
+# - Bayesian Lasso (rstanarm) per PV with school RE
+# - Pool fixed effects across 5 PVs (Rubin-style), export CSV
+# - glmnet L1 stability: leave-one-JKZONE-out, export + plot
+# - Grouped CV (by school) for PV1, weighted RMSE, export CSV
+# ============================================================
+
+# ---- packages
+req <- c("readxl","dplyr","tibble","ggplot2","rstanarm",
+         "broom.mixed","glmnet","rsample","readr","purrr","stringr")
+need <- req[!sapply(req, requireNamespace, quietly = TRUE)]
+if (length(need)) install.packages(need, repos = "https://cloud.r-project.org")
+invisible(lapply(req, library, character.only = TRUE))
+
+set.seed(2021)
+
+# ---- I/O
+in_xlsx <- "TUR_R.xlsx"
+out_dir <- "outputs"
+dir.create(out_dir, showWarnings = FALSE)
+dir.create(file.path(out_dir, "fits"), showWarnings = FALSE)
+
+# ---- core columns
+pv_vars    <- c("ASRREA01","ASRREA02","ASRREA03","ASRREA04","ASRREA05")
+weight_var <- "TCHWGT"
+school_id  <- "IDSCHOOL"
+jk_zone    <- "JKZONE"
+jk_rep     <- "JKREP"
+
+# ---- predictors (keep the ones that exist)
+candidate_preds <- c("ASBG01","ACBG03A","ACBG03B","ASDGSLR","ASDG05S","ASDHSES")
+
+# ---- load
+dat <- readxl::read_excel(in_xlsx)
+
+# ---- checks
+needed <- c(pv_vars, weight_var, school_id, jk_zone, jk_rep)
+miss <- setdiff(needed, names(dat))
+if (length(miss)) stop("Missing required columns: ", paste(miss, collapse=", "))
+
+preds <- intersect(candidate_preds, names(dat))
+if (!length(preds)) stop("No predictor columns found from candidate list.")
+
+# ---- light recode & housekeeping
+# factor the school id
+dat <- dat %>%
+  dplyr::mutate(!!school_id := as.factor(.data[[school_id]]))
+
+# recode ASBG01 to 0/1 only if it exists
+if ("ASBG01" %in% names(dat)) {
+  dat <- dat %>%
+    dplyr::mutate(
+      ASBG01 = dplyr::case_when(
+        ASBG01 == 2 ~ 1,  # Girl -> 1
+        ASBG01 == 1 ~ 0,  # Boy  -> 0
+        TRUE ~ NA_real_
+      )
+    )
+}
+
+
+# Normalize weights (mean ≈ 1) and drop rows with any missing in needed vars
+dat <- dat |>
+  dplyr::mutate(.w = .data[[weight_var]] / mean(.data[[weight_var]], na.rm = TRUE)) |>
+  dplyr::filter(if_all(all_of(c(preds, pv_vars, school_id, jk_zone, jk_rep, ".w")), ~ !is.na(.x)))
+
+# ---- rstanarm knobs
+CHAINS  <- 2
+ITER    <- 4000
+WARMUP  <- 2000
+ADDELTA <- 0.98
+
+re_prior <- rstanarm::decov(regularization = 4)  # stronger shrink on RE
+
+make_formula <- function(y_col, z_pred_names, group) {
+  as.formula(sprintf("%s ~ 1 + %s + (1 | %s)",
+                     y_col, paste(z_pred_names, collapse = " + "), group))
+}
+
+fit_blasso_scaled_z <- function(df, pv_name) {
+  # 0) keep a working copy
+  d <- df
+
+  # 1) standardize Y for geometry
+  y_raw <- d[[pv_name]]
+  y_mu  <- mean(y_raw)
+  y_sd  <- sd(y_raw)
+  d$.y  <- (y_raw - y_mu) / y_sd
+
+  # 2) z-score predictors (per 1 SD)
+  z_names <- paste0("z_", preds)
+  d[z_names] <- lapply(preds, function(p) as.numeric(scale(d[[p]])))
+
+  # 3) fit
+  fit <- rstanarm::stan_glmer(
+    formula = make_formula(".y", z_names, school_id),
+    data = d,
+    family = gaussian(),
+    prior = rstanarm::laplace(scale = 0.25),          # L1 on fixed effects
+    prior_intercept = rstanarm::normal(0, 2),
+    prior_covariance = re_prior,
+    QR = TRUE,
+    chains = CHAINS, iter = ITER, warmup = WARMUP, cores = CHAINS,
+    seed = 2021, refresh = 100, adapt_delta = ADDELTA,
+    control = list(max_treedepth = 15),
+    weights = .w
+  )
+
+  # 4) tidy fixed effects and back-transform to PIRLS points
+  fx <- broom.mixed::tidy(fit, effects = "fixed", conf.int = TRUE) |>
+    dplyr::filter(term %in% z_names) |>
+    dplyr::mutate(
+      var = stringr::str_remove(term, "^z_"),
+      estimate_points = estimate * y_sd,
+      conf.low_points  = conf.low * y_sd,
+      conf.high_points = conf.high * y_sd,
+      pv = pv_name,
+      y_sd = y_sd, y_mu = y_mu
+    ) |>
+    dplyr::select(pv, var, estimate, conf.low, conf.high,
+                  estimate_points, conf.low_points, conf.high_points, y_sd, y_mu)
+
+  list(fit = fit, fx = fx)
+}
+
+# ---- run all PVs
+fits <- list()
+fx_rows <- list()
+
+message("\n=== Fitting Bayesian Lasso with school RE across PVs ===")
+for (pv in pv_vars) {
+  cat("Fitting ", pv, " ...\n")
+  res <- fit_blasso_scaled_z(dat, pv)
+  saveRDS(res$fit, file = file.path(out_dir, "fits", paste0("fit_", pv, ".rds")))
+  fits[[pv]]   <- res$fit
+  fx_rows[[pv]] <- res$fx
+}
+
+results_fx_by_pv <- dplyr::bind_rows(fx_rows)
+readr::write_csv(results_fx_by_pv, file.path(out_dir, "results_fx_by_pv.csv"))
+
+# ---- pool across PVs (Rubin-style for fixed effects)
+pool_rubin <- function(df_by_pv) {
+  # df_by_pv: pv, var, estimate_points + (conf from MCMC not used for W here)
+  # Use posterior SD per PV as within-PV SE for each var (from tidy 'sd' is not in output)
+  # We approximate within-PV variance using posterior draws via as.matrix if needed.
+  # Simpler: use the reported conf.low/high to back out SE under normal approx.
+  df <- df_by_pv |>
+    dplyr::mutate(
+      se_points = (conf.high_points - conf.low_points) / (2 * 1.96)
+    )
+
+  pooled <- df |>
+    dplyr::group_by(var) |>
+    dplyr::summarise(
+      m = dplyr::n(),
+      qbar = mean(estimate_points),
+      W = mean(se_points^2),
+      B = stats::var(estimate_points),
+      .groups = "drop"
+    ) |>
+    dplyr::mutate(
+      Tvar = W + (1 + 1/m) * B,
+      se_pooled = sqrt(Tvar),
+      conf.low_points  = qbar - 1.96 * se_pooled,
+      conf.high_points = qbar + 1.96 * se_pooled
+    ) |>
+    dplyr::select(var, qbar, se_pooled, conf.low_points, conf.high_points, m, W, B, Tvar) |>
+    dplyr::rename(estimate_points = qbar)
+
+  pooled
+}
+
+results_fx_pooled <- pool_rubin(results_fx_by_pv)
+readr::write_csv(results_fx_pooled, file.path(out_dir, "results_fx_pooled.csv"))
+
+# A compact table for paper
+pooled_PV_table <- results_fx_pooled |>
+  dplyr::transmute(
+    Predictor = var,
+    Estimate = round(estimate_points, 2),
+    `95% CI` = sprintf("[%.2f, %.2f]", conf.low_points, conf.high_points)
+  )
+
+readr::write_csv(pooled_PV_table, file.path(out_dir, "pooled_PV_table.csv"))
+
+# ---- glmnet stability (leave-one-JKZONE-out), PV1
+message("\n=== glmnet L1 stability by JKZONE (ASRREA01) ===")
+make_x <- function(d) {
+  X <- as.data.frame(lapply(preds, function(p) as.numeric(scale(d[[p]]))))
+  colnames(X) <- preds
+  as.matrix(X)
+}
+make_y <- function(d, pv) d[[pv]]
+
+zones <- sort(unique(dat[[jk_zone]]))
+sel_counts <- setNames(rep(0, length(preds)), preds)
+
+for (z in zones) {
+  d_tr <- dat[dat[[jk_zone]] != z, , drop = FALSE]
+  X <- make_x(d_tr)
+  y <- make_y(d_tr, pv_vars[1])  # ASRREA01
+  w <- d_tr$.w
+  # CV for lambda, use lambda.1se for parsimony
+  cvf <- glmnet::cv.glmnet(x = X, y = y, weights = w, alpha = 1, family = "gaussian")
+  cf  <- glmnet::coef.glmnet(glmnet::glmnet(X, y, weights = w, alpha = 1),
+                             s = cvf$lambda.1se)
+  nz  <- rownames(cf)[which(as.numeric(cf) != 0)]
+  picked <- intersect(preds, nz)
+  sel_counts[picked] <- sel_counts[picked] + 1
+}
+stab <- tibble::tibble(
+  var = names(sel_counts),
+  freq = as.numeric(sel_counts) / length(zones)
+)
+readr::write_csv(stab, file.path(out_dir, "glmnet_stability_by_jkzone.csv"))
+
+# Plot
+p_stab <- ggplot2::ggplot(stab, aes(x = freq, y = reorder(var, freq))) +
+  geom_col(fill = "grey30") +
+  labs(title = "glmnet L1 stability (leave-one-JKZONE-out), ASRREA01",
+       x = "Selection frequency", y = "Predictor (per 1 SD)") +
+  theme_minimal(base_size = 14)
+ggplot2::ggsave(filename = file.path(out_dir, "glmnet_stability_by_jkzone.png"),
+                plot = p_stab, width = 9, height = 6, dpi = 150)
+
+# ---- Grouped CV by school (PV1), weighted RMSE
+message("\n=== Grouped CV by school (PV1), weighted RMSE ===")
+
+# Build a modeling matrix (z-scored X) once
+X_all <- make_x(dat)              # uses your preds, z-scored on full data
+y_all <- make_y(dat, pv_vars[1])  # ASRREA01
+w_all <- dat$.w
+
+# rsample folds grouped by school
+v <- min(10, dplyr::n_distinct(dat[[school_id]]))
+folds <- rsample::group_vfold_cv(dat, v = v, group = school_id)
+
+rmse_w <- function(resid, w) sqrt(sum(w * resid^2) / sum(w))
+
+cv_rows <- purrr::map_dfr(seq_along(folds$splits), function(i) {
+  sp <- folds$splits[[i]]
+  tr_rows <- sp$in_id     # analysis (training) row indices
+  as_rows <- sp$out_id    # assessment (test) row indices
+
+  X_tr <- X_all[tr_rows, , drop = FALSE]
+  y_tr <- y_all[tr_rows]
+  w_tr <- w_all[tr_rows]
+
+  X_as <- X_all[as_rows, , drop = FALSE]
+  y_as <- y_all[as_rows]
+  w_as <- w_all[as_rows]
+
+  # choose lambda by CV on training, then predict on held-out schools
+  cvfit <- glmnet::cv.glmnet(X_tr, y_tr, weights = w_tr, alpha = 1, family = "gaussian")
+  mfit  <- glmnet::glmnet(X_tr, y_tr, weights = w_tr, alpha = 1)
+  yhat  <- as.numeric(stats::predict(mfit, newx = X_as, s = cvfit$lambda.1se))
+
+  tibble::tibble(fold = i, rmse_weighted = rmse_w(y_as - yhat, w_as))
+})
+
+# save per-fold RMSEs
+readr::write_csv(cv_rows, file.path(out_dir, "grouped_cv_by_school_rmse_pv1.csv"))
+
+# optional: a quick summary in the console
+cv_rows %>%
+  summarise(mean_rmse = mean(rmse_weighted),
+            sd_rmse   = sd(rmse_weighted),
+            n_folds   = dplyr::n()) %>%
+  print()
+
+```
+
+```{r}
+# Grouped CV by school (PV1), weighted RMSE
+# --- Grouped CV by school (PV1), weighted RMSE — robust version
+grp_col <- rlang::sym(school_id)
+v <- min(10, dplyr::n_distinct(dat[[school_id]]))
+folds <- rsample::group_vfold_cv(dat, v = v, group = !!grp_col)
+
+rmse_w <- function(resid, w) sqrt(sum(w * resid^2) / sum(w))
+
+cv_rows <- purrr::map_dfr(seq_len(nrow(folds)), function(i) {
+  sp   <- folds$splits[[i]]
+  d_tr <- rsample::analysis(sp)
+  d_as <- rsample::assessment(sp)
+
+  # Guard against degenerate folds
+  y_tr <- d_tr[[pv_vars[1]]]
+  if (isTRUE(sd(y_tr) == 0)) {
+    return(tibble::tibble(fold = i, rmse_weighted = NA_real_))
+  }
+
+  # Standardize X using TRAINING means/SDs, apply to assessment
+  mu  <- vapply(preds, function(p) mean(d_tr[[p]], na.rm = TRUE), numeric(1))
+  sdx <- vapply(preds, function(p)  sd(d_tr[[p]], na.rm = TRUE), numeric(1))
+  keep <- which(is.finite(sdx) & sdx > 0)
+  if (length(keep) == 0) {
+    return(tibble::tibble(fold = i, rmse_weighted = NA_real_))
+  }
+  Pk <- preds[keep]
+
+  X_tr <- scale(d_tr[Pk], center = mu[Pk], scale = sdx[Pk]) |> as.matrix()
+  X_as <- scale(d_as[Pk], center = mu[Pk], scale = sdx[Pk]) |> as.matrix()
+
+  y_as <- d_as[[pv_vars[1]]]
+  w_tr <- d_tr$.w; w_as <- d_as$.w
+
+  cvfit <- glmnet::cv.glmnet(X_tr, y_tr, weights = w_tr, alpha = 1, family = "gaussian")
+  yhat  <- as.numeric(predict(cvfit$glmnet.fit, newx = X_as, s = cvfit$lambda.1se))
+
+  tibble::tibble(fold = i, rmse_weighted = rmse_w(y_as - yhat, w_as))
+})
+
+readr::write_csv(cv_rows, file.path(out_dir, "grouped_cv_by_school_rmse_pv1.csv"))
+
+# Optional quick summary:
+cv_rows |> dplyr::summarise(mean = mean(rmse_weighted, na.rm = TRUE),
+                            sd   = sd(rmse_weighted,   na.rm = TRUE),
+                            min  = min(rmse_weighted,  na.rm = TRUE),
+                            max  = max(rmse_weighted,  na.rm = TRUE))
+
+
+readr::write_csv(cv_rows, file.path(out_dir, "grouped_cv_by_school_rmse_pv1.csv"))
+
+```
+
+```{r}
+# --- Grouped CV by school (PV1), weighted RMSE (FIXED) ---
+set.seed(2021)
+
+v      <- min(10, dplyr::n_distinct(dat[[school_id]]))
+folds  <- rsample::group_vfold_cv(dat, v = v, group = school_id)
+
+rmse_w <- function(resid, w) sqrt(sum(w * resid^2) / sum(w))
+
+cv_rows <- purrr::map_dfr(seq_len(nrow(folds)), function(i) {
+  sp   <- folds$splits[[i]]
+  d_tr <- rsample::analysis(sp)
+  d_as <- rsample::assessment(sp)
+
+  # Train-only scaling params
+  mu <- sapply(preds, function(p) mean(d_tr[[p]], na.rm = TRUE))
+  sd <- sapply(preds, function(p) sd  (d_tr[[p]], na.rm = TRUE))
+  sd[sd == 0] <- 1  # guard against zero-variance predictors in a fold
+
+  make_x <- function(d){
+    X <- as.matrix(d[, preds, drop = FALSE])
+    X <- sweep(X, 2, mu, "-")
+    X <- sweep(X, 2, sd, "/")
+    colnames(X) <- preds
+    X
+  }
+
+  X_tr <- make_x(d_tr); y_tr <- d_tr[[pv_vars[1]]]; w_tr <- d_tr$.w
+  X_as <- make_x(d_as); y_as <- d_as[[pv_vars[1]]]; w_as <- d_as$.w
+
+  if (stats::sd(y_tr) < 1e-10) {
+    tibble::tibble(fold = i, rmse_weighted = NA_real_, note = "y_tr constant in fold")
+  } else {
+    cvfit <- glmnet::cv.glmnet(X_tr, y_tr, weights = w_tr, alpha = 1, family = "gaussian")
+    yhat  <- as.numeric(predict(cvfit$glmnet.fit, newx = X_as, s = cvfit$lambda.1se))
+    tibble::tibble(fold = i, rmse_weighted = rmse_w(y_as - yhat, w_as))
+  }
+})
+
+readr::write_csv(cv_rows, file.path(out_dir, "grouped_cv_by_school_rmse_pv1.csv"))
+
+```
