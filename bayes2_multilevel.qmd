@@ -1,10 +1,11 @@
 ---
-title: "bayes2_multilevel"
+title: "bayes2_multilevel_PIRLS"
+author: Fatih Ozkan
 format: html
 editor: visual
 ---
 
-Quarto enables you to weave together content and executable code into a finished document.
+
 
 ## 1. Load Required Packages
 
