@@ -4,6 +4,7 @@ type: software
 title: "PIRLS 2021 Türkiye — Bayesian LASSO & Multilevel Analysis"
 version: 1.0.0
 date-released: 2025-12-05
+doi: 10.5281/zenodo.25590579
 license: MIT
 repository-code: "https://github.com/fatiihozkann/PIRLLS"
 authors:
