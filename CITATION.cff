@@ -1,0 +1,24 @@
+cff-version: 1.2.0
+message: "If you use this replication code, please cite the accompanying article."
+type: software
+title: "PIRLS 2021 Türkiye — Bayesian LASSO & Multilevel Analysis"
+version: 1.0.0
+date-released: 2025-12-05
+license: MIT
+repository-code: "https://github.com/fatiihozkann/PIRLLS"
+authors:
+  - family-names: "Ozkan"
+    given-names: "Fatih"
+    orcid: "https://orcid.org/0000-0002-0762-1091"
+    affiliation: "University of Houston"
+preferred-citation:
+  type: article
+  authors:
+    - family-names: "Ozkan"
+      given-names: "Fatih"
+      orcid: "https://orcid.org/0000-0002-0762-1091"
+  title: "Bayesian LASSO regression for identifying home and parental predictors of reading achievement: Evidence from PIRLS 2021 Türkiye"
+  journal: "Practical Assessment, Research, & Evaluation"
+  volume: 31
+  issue: 1
+  year: 2026
